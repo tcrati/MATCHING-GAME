@@ -1,0 +1,736 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>เกมจับคู่: ความปลอดภัยของระบบสารสนเทศ</title>
+    <!-- Google Fonts: Prompt -->
+    <link href="https://fonts.googleapis.com/css2?family=Prompt:wght@300;400;600;700&display=swap" rel="stylesheet">
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* กำหนดให้ใช้ Font Prompt ทั่วทั้ง body */
+        body {
+            font-family: 'Prompt', sans-serif;
+        }
+
+        /* Custom styles for card flip effect */
+        .card-container {
+            perspective: 1000px;
+            cursor: pointer;
+        }
+        .card {
+            width: 100%;
+            height: 100%;
+            transition: transform 0.6s;
+            transform-style: preserve-3d;
+            position: relative;
+        }
+        .card.is-flipped {
+            transform: rotateY(180deg);
+        }
+        .card-face {
+            position: absolute;
+            width: 100%;
+            height: 100%;
+            backface-visibility: hidden;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 0.5rem; 
+            border-radius: 0.5rem;
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -2px rgba(0, 0, 0, 0.1);
+            text-align: center;
+            font-weight: 600;
+            line-height: 1.4;
+        }
+        .card-front {
+            background-color: #3b82f6; /* Blue 500 */
+            color: white;
+            font-size: 1.1rem;
+            transform: rotateY(0deg);
+            user-select: none;
+            border: 4px solid #1d4ed8; /* Blue 700 */
+        }
+        .card-back {
+            background-color: #eff6ff; /* Blue 50 */
+            color: #1f2937; /* Gray 800 */
+            transform: rotateY(180deg);
+            border: 4px solid #93c5fd; /* Blue 300 */
+            font-size: 0.85rem; 
+            font-weight: 500;
+        }
+        .card.is-matched .card-back {
+            background-color: #d1fae5; /* Green 100 */
+            border-color: #10b981; /* Green 500 */
+        }
+        .card-container:hover .card-front {
+            background-color: #60a5fa; /* Blue 400 on hover */
+        }
+
+        /* Adjust grid for 4x4 layout (16 cards) */
+        #game-board {
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+        }
+    </style>
+    <script type="module">
+        // =================================================================
+        // 1. FIREBASE & AUTH SETUP (Multi-User Data Separation)
+        // =================================================================
+
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        // เพิ่ม signOut สำหรับฟังก์ชันออกจากระบบ
+        import { getAuth, signInAnonymously, signInWithCustomToken, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, getDoc, updateDoc, deleteDoc, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global Firebase Variables (Provided by Canvas Environment)
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let app;
+        let db;
+        let auth;
+        let userId = null;
+        let isAuthReady = false;
+        
+        // Firestore path for the current user's game state
+        const getGameDocRef = (uid) => {
+            // Private data path: /artifacts/{appId}/users/{userId}/games/matchingGame
+            return doc(db, 'artifacts', appId, 'users', uid, 'games', 'matchingGame');
+        };
+
+        const initFirebase = async () => {
+            try {
+                // Set Firestore log level for debugging
+                setLogLevel('Debug');
+                
+                app = initializeApp(firebaseConfig);
+                auth = getAuth(app);
+                db = getFirestore(app);
+
+                // --- MODIFIED AUTH FLOW: Immediately sign in to get a userId without relying on onAuthStateChanged listener ---
+                let userCredential;
+                if (initialAuthToken) {
+                    // Try token first, fallback to anonymous if token fails (common practice in Canvas)
+                    userCredential = await signInWithCustomToken(auth, initialAuthToken).catch(e => {
+                        console.warn("Custom token failed, falling back to anonymous sign-in:", e);
+                        return signInAnonymously(auth);
+                    });
+                } else {
+                    userCredential = await signInAnonymously(auth);
+                }
+                
+                userId = userCredential.user.uid;
+                isAuthReady = true;
+                console.log('Firebase Auth Ready. User ID:', userId);
+                // --- END MODIFIED AUTH FLOW ---
+
+                // ซ่อน Loading และแสดงข้อความปกติ
+                document.getElementById('loading-indicator').classList.add('hidden');
+                document.getElementById('message').classList.remove('hidden');
+
+                // Load the game data after authentication is complete
+                await loadGameData(); 
+
+            } catch (error) {
+                console.error("Firebase Initialization or Auth Error:", error);
+                document.getElementById('message').textContent = 'ข้อผิดพลาดในการเชื่อมต่อฐานข้อมูล: ' + error.message;
+            }
+        };
+
+        // =================================================================
+        // 2. GAME CONSTANTS AND STATE
+        // =================================================================
+
+        const MATCHING_PAIRS = [
+            // 1. ภัยคุกคามต่อฮาร์ดแวร์ (ID: HARDWARE)
+            { id: 'H1', categoryId: 'HARDWARE', type: 'ภัยคุกคามต่อฮาร์ดแวร์', icon: '🖥️', description: 'อุปกรณ์ชำรุดเสียหาย ไม่สามารถใช้งานได้' },
+            { id: 'H2', categoryId: 'HARDWARE', type: 'ภัยคุกคามต่อฮาร์ดแวร์', icon: '🖥️', description: 'การลักขโมยหรือการทำลายอุปกรณ์' },
+            // 2. ภัยคุกคามต่อซอฟต์แวร์ (ID: SOFTWARE)
+            { id: 'S1', categoryId: 'SOFTWARE', type: 'ภัยคุกคามต่อซอฟต์แวร์', icon: '⚙️', description: 'ซอฟต์แวร์ใช้งานไม่ได้/ได้ผลลัพธ์ที่ไม่ถูกต้องจากการใช้งานซอฟต์แวร์' },
+            // 3. ภัยคุกคามต่อข้อมูล (ID: DATA) - เพิ่มตัวอย่างที่ 3
+            { id: 'D1', categoryId: 'DATA', type: 'ภัยคุกคามต่อข้อมูล', icon: '🔒', description: 'ข้อมูลสูญหาย' },
+            { id: 'D2', categoryId: 'DATA', type: 'ภัยคุกคามต่อข้อมูล', icon: '🔒', description: 'ข้อมูลส่วนตัวถูกเผยแพร่โดยไม่ได้รับอนุญาต' },
+            { id: 'D3', categoryId: 'DATA', type: 'ภัยคุกคามต่อข้อมูล', icon: '🔒', description: 'การนำข้อมูลไปใช้งานโดยไม่ได้รับอนุญาต' },
+            // 4. ภัยคุกคามต่อระบบเครือข่ายและอุปกรณ์สื่อสาร (ID: NETWORK)
+            { id: 'N1', categoryId: 'NETWORK', type: 'ภัยคุกคามต่อระบบเครือข่ายและอุปกรณ์สื่อสาร', icon: '🌐', description: 'ระบบเครือข่ายและการสื่อสารขัดข้องไม่สามารถใช้งานได้' },
+            { id: 'N2', categoryId: 'NETWORK', type: 'ภัยคุกคามต่อระบบเครือข่ายและอุปกรณ์สื่อสาร', icon: '🌐', description: 'อุปกรณ์เครือข่ายถูกปรับแต่งแก้ไขข้อมูลโดยไม่ได้รับอนุญาต' }
+        ];
+
+        let gameCards = [];
+        let flippedCards = [];
+        let matchesFound = 0;
+        const totalMatches = MATCHING_PAIRS.length; // 8 คู่
+        let isProcessing = false;
+        let isPaused = false; 
+        let pauseTime = 0; 
+        let playerName = ''; 
+        let timerInterval;
+        let startTime;
+        let elapsedTime = 0;
+
+        // =================================================================
+        // 3. UTILITY FUNCTIONS (Shuffle, UI, Timer)
+        // =================================================================
+        
+        // สร้างการ์ดทั้งหมด 16 ใบ (8 คู่)
+        const generateCards = () => {
+            let cards = [];
+            MATCHING_PAIRS.forEach(pair => {
+                // การ์ดประเภทภัยคุกคาม (Card 1)
+                cards.push({
+                    content: pair.type,
+                    icon: pair.icon,
+                    matchId: pair.categoryId, 
+                    isType: true,
+                    isFlipped: false,
+                    isMatched: false
+                });
+                // การ์ดผลกระทบ/ตัวอย่าง (Card 2)
+                cards.push({
+                    content: pair.description,
+                    icon: pair.icon,
+                    matchId: pair.categoryId, 
+                    isType: false,
+                    isFlipped: false,
+                    isMatched: false
+                });
+            });
+            return cards;
+        };
+
+        // ฟังก์ชันสลับการ์ด (Fisher-Yates Shuffle)
+        const shuffleArray = (array) => {
+            for (let i = array.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                // FIX: Changed the array destructuring assignment to ensure the right side is correctly identified as an array/iterable.
+                [array[i], array[j]] = [array[j], array[i]];
+            }
+            return array;
+        };
+
+        const updateTimerDisplay = () => {
+            elapsedTime = Date.now() - startTime;
+            const totalSeconds = Math.floor(elapsedTime / 1000);
+            const minutes = String(Math.floor(totalSeconds / 60)).padStart(2, '0');
+            const seconds = String(totalSeconds % 60).padStart(2, '0');
+            document.getElementById('score').textContent = `เวลาที่ใช้: ${minutes}:${seconds}`;
+        };
+        
+        const updatePlayerNameDisplay = () => {
+             document.getElementById('player-name-display').textContent = playerName || 'ผู้เล่นใหม่';
+             
+             // แสดง User ID เพื่อระบุตัวผู้เล่นในสภาพแวดล้อม Multi-User
+             const idDisplay = document.getElementById('player-id-display');
+             if (userId) {
+                 idDisplay.textContent = `(ID: ${userId.substring(0, 8)}...)`; 
+             } else {
+                 idDisplay.textContent = `(กำลังตรวจสอบสิทธิ์...)`;
+             }
+        }
+
+        const showMessage = (msg, color = 'text-blue-600') => {
+            const msgElement = document.getElementById('message');
+            msgElement.className = `${color} font-bold mt-4 text-lg text-center`;
+            msgElement.textContent = msg;
+        };
+
+        const createCardUI = (card, index) => {
+            const container = document.createElement('div');
+            container.className = `card-container h-full w-full ${isPaused ? 'opacity-50 pointer-events-none' : ''}`;
+            container.dataset.index = index;
+            container.addEventListener('click', () => flipCard(index));
+
+            const cardElement = document.createElement('div');
+            cardElement.className = `card ${card.isFlipped ? 'is-flipped' : ''} ${card.isMatched ? 'is-matched' : ''}`;
+
+            const cardFront = document.createElement('div');
+            cardFront.className = 'card-face card-front text-xl sm:text-2xl';
+            cardFront.textContent = '❓'; 
+
+            const cardBack = document.createElement('div');
+            cardBack.className = 'card-face card-back text-xs sm:text-sm flex flex-col justify-center items-center';
+            
+            const iconElement = document.createElement('span');
+            iconElement.className = 'text-2xl sm:text-3xl mb-1'; 
+            iconElement.textContent = card.icon;
+            
+            const textElement = document.createElement('span');
+            textElement.className = 'text-center p-0.5';
+            textElement.textContent = card.content;
+
+            cardBack.appendChild(iconElement);
+            cardBack.appendChild(textElement);
+
+            cardElement.appendChild(cardFront);
+            cardElement.appendChild(cardBack);
+            container.appendChild(cardElement);
+
+            return container;
+        };
+
+        const renderCards = () => {
+            const board = document.getElementById('game-board');
+            board.innerHTML = ''; 
+            
+            board.className = 'grid grid-cols-4 gap-3 sm:gap-4 max-w-7xl mx-auto';
+            
+            gameCards.forEach((card, index) => {
+                const cardWrapper = document.createElement('div');
+                cardWrapper.className = 'aspect-w-3 aspect-h-4 h-32 md:h-40'; 
+                cardWrapper.appendChild(createCardUI(card, index));
+                board.appendChild(cardWrapper);
+            });
+        };
+
+        // =================================================================
+        // 4. FIRESTORE DATA MANAGEMENT
+        // =================================================================
+
+        // Function to save the current game state to Firestore
+        const saveGameState = async (newGame = false) => {
+            if (!isAuthReady || !userId) return;
+            
+            try {
+                const gameData = {
+                    playerName: playerName,
+                    gameCards: gameCards, // This is the unique, shuffled card array for the player
+                    matchesFound: matchesFound,
+                    isPaused: isPaused,
+                    elapsedTime: newGame ? 0 : elapsedTime,
+                    lastPlayed: new Date(),
+                    startedTime: newGame ? Date.now() : startTime,
+                };
+
+                // Use setDoc for initial save/overwrite, updateDoc for later changes if needed
+                await setDoc(getGameDocRef(userId), gameData);
+                console.log("Game state saved successfully for user:", userId);
+            } catch (e) {
+                console.error("Error saving document: ", e);
+            }
+        };
+
+        // Function to load the game state from Firestore
+        const loadGameData = async () => {
+            if (!isAuthReady || !userId) {
+                console.warn("Auth not ready or user ID missing. Cannot load game data.");
+                resetGame(); // Proceed to initial setup if auth fails
+                return;
+            }
+
+            try {
+                const docSnap = await getDoc(getGameDocRef(userId));
+
+                if (docSnap.exists() && docSnap.data().gameCards) {
+                    const data = docSnap.data();
+                    console.log("Existing game state loaded:", data);
+                    
+                    // Restore state
+                    playerName = data.playerName || '';
+                    gameCards = data.gameCards;
+                    matchesFound = data.matchesFound;
+                    isPaused = data.isPaused;
+                    elapsedTime = data.elapsedTime || 0;
+                    startTime = Date.now() - elapsedTime; // Calculate start time based on loaded elapsed time
+                    
+                    if (data.isPaused) {
+                        // If paused, just render and show pause message
+                        resetTimer(); // Reset but don't start
+                        showMessage('เกมก่อนหน้าถูกหยุดชั่วคราวอยู่. กด "เล่นต่อ" เพื่อเริ่ม', 'text-yellow-600');
+                        document.getElementById('pause-button').textContent = 'เล่นต่อ (Resume)';
+                        document.getElementById('pause-button').classList.remove('bg-yellow-500', 'hover:bg-yellow-600');
+                        document.getElementById('pause-button').classList.add('bg-green-500', 'hover:bg-green-600');
+                        document.getElementById('pause-button').disabled = false;
+                        document.getElementById('pause-button').style.display = 'inline-block';
+                        document.getElementById('start-button').style.display = 'none';
+
+                    } else if (matchesFound === totalMatches) {
+                         // Game already finished
+                         endGame(false, data.elapsedTime); // Display final score
+                    } else {
+                        // Game in progress, auto-resume
+                        startNewGame(playerName, true); // True to indicate resuming
+                        document.getElementById('pause-button').disabled = false;
+                        document.getElementById('pause-button').style.display = 'inline-block';
+                        document.getElementById('start-button').style.display = 'none';
+                    }
+
+                    renderCards();
+                    updatePlayerNameDisplay(); // Updated with safety check
+                    updateTimerDisplay(); // Initial display of elapsed time
+
+                } else {
+                    console.log("No existing game state found. Starting fresh.");
+                    // No existing game, proceed to initial setup
+                    resetGame();
+                }
+            } catch (e) {
+                console.error("Error loading document: ", e);
+                resetGame(); // Fallback to fresh start on error
+            }
+
+            // Ensure name input is shown if name is missing
+            if (!playerName) {
+                showNameInput();
+            }
+        };
+        
+        // =================================================================
+        // 5. AUTH LOGIC
+        // =================================================================
+
+        const signOutUser = async () => {
+            try {
+                if (auth) {
+                    await signOut(auth);
+                    console.log("User signed out successfully.");
+                }
+
+                // Reset local state
+                userId = null;
+                playerName = '';
+                
+                // Reset game UI and state, then prompt for a new name
+                resetGame();
+                showNameInput();
+                showMessage('ออกจากระบบแล้ว. กรุณาลงชื่อเข้าใช้หรือเริ่มเกมใหม่', 'text-indigo-600');
+
+            } catch (error) {
+                console.error("Error signing out:", error);
+                showMessage('เกิดข้อผิดพลาดในการออกจากระบบ: ' + error.message, 'text-red-600');
+            }
+        };
+
+
+        // =================================================================
+        // 6. AUDIO LOGIC (ถูกนำออกแล้ว)
+        // =================================================================
+
+        // =================================================================
+        // 7. GAME LOGIC (Flip, Match, Pause, End)
+        // =================================================================
+
+        const checkMatch = async () => {
+            isProcessing = true;
+            
+            const [card1Index, card2Index] = flippedCards.map(c => parseInt(c.dataset.index));
+            const card1 = gameCards[card1Index];
+            const card2 = gameCards[card2Index];
+
+            if (card1.matchId === card2.matchId && card1.isType !== card2.isType) {
+                // Match successful
+                card1.isMatched = true;
+                card2.isMatched = true;
+                matchesFound++;
+
+                document.querySelector(`.card-container[data-index='${card1Index}'] .card`).classList.add('is-matched');
+                document.querySelector(`.card-container[data-index='${card2Index}'] .card`).classList.add('is-matched');
+
+                showMessage('จับคู่สำเร็จ! ยอดเยี่ยม!', 'text-green-600');
+                
+                // Save updated match state
+                await saveGameState(); 
+
+                if (matchesFound === totalMatches) {
+                    setTimeout(endGame, 800);
+                } else {
+                    flippedCards = [];
+                    isProcessing = false;
+                }
+            } else {
+                // Match failed
+                showMessage('จับคู่ไม่สำเร็จ ลองใหม่!', 'text-red-600');
+                
+                setTimeout(() => {
+                    // Flip back
+                    card1.isFlipped = false;
+                    card2.isFlipped = false;
+                    
+                    document.querySelector(`.card-container[data-index='${card1Index}'] .card`).classList.remove('is-flipped');
+                    document.querySelector(`.card-container[data-index='${card2Index}'] .card`).classList.remove('is-flipped');
+
+                    flippedCards = [];
+                    isProcessing = false;
+                    showMessage('กำลังรอ...', 'text-gray-600');
+
+                    // Save state after flip-back (only isFlipped changes)
+                    saveGameState(); 
+                }, 1000);
+            }
+        };
+
+        const flipCard = (index) => {
+            if (!timerInterval && !isPaused) return; // Game hasn't started or is finished
+            if (isProcessing || gameCards[index].isMatched || gameCards[index].isFlipped || flippedCards.length >= 2) {
+                return;
+            }
+
+            const card = gameCards[index];
+            card.isFlipped = true;
+            document.querySelector(`.card-container[data-index='${index}'] .card`).classList.add('is-flipped');
+            
+            const cardElement = document.querySelector(`.card-container[data-index='${index}']`);
+            flippedCards.push(cardElement);
+
+            // Save state immediately after flipping
+            saveGameState();
+
+            if (flippedCards.length === 2) {
+                checkMatch();
+            }
+        };
+
+        const togglePause = async () => {
+            const pauseButton = document.getElementById('pause-button');
+            
+            if (!timerInterval && !isPaused) return;
+
+            if (!isPaused) {
+                // PAUSE
+                clearInterval(timerInterval);
+                timerInterval = null;
+                isPaused = true;
+                pauseTime = Date.now(); 
+                pauseButton.textContent = 'เล่นต่อ (Resume)';
+                pauseButton.classList.remove('bg-yellow-500', 'hover:bg-yellow-600');
+                pauseButton.classList.add('bg-green-500', 'hover:bg-green-600');
+                showMessage('หยุดชั่วคราวแล้ว. กด "เล่นต่อ" เพื่อดำเนินการต่อ', 'text-yellow-600');
+                await saveGameState(); // Save state when paused
+            } else {
+                // RESUME
+                startTime += (Date.now() - pauseTime);
+                
+                timerInterval = setInterval(updateTimerDisplay, 1000);
+                isPaused = false;
+                pauseButton.textContent = 'หยุดชั่วคราว (Pause)';
+                pauseButton.classList.remove('bg-green-500', 'hover:bg-green-600');
+                pauseButton.classList.add('bg-yellow-500', 'hover:bg-yellow-600');
+                showMessage(`กำลังเล่นต่อ คุณ ${playerName}!`, 'text-blue-600');
+                await saveGameState(); // Save state when resumed (setting isPaused: false)
+            }
+            
+            renderCards(); 
+        };
+
+        // Helper to reset the timer UI without starting
+        const resetTimer = () => {
+            if (timerInterval) clearInterval(timerInterval);
+            timerInterval = null; 
+            elapsedTime = 0;
+            document.getElementById('score').textContent = `เวลาที่ใช้: 00:00`;
+        }
+
+        // isRestarted = false if called from endGame
+        const endGame = async (isRestarted = false, finalTime = elapsedTime) => {
+            clearInterval(timerInterval); 
+            timerInterval = null;
+            
+            const totalSeconds = Math.floor(finalTime / 1000);
+            const minutes = String(Math.floor(totalSeconds / 60)).padStart(2, '0');
+            const seconds = String(totalSeconds % 60).padStart(2, '0');
+            const finalTimeDisplay = `${minutes}:${seconds}`;
+
+            const pauseButton = document.getElementById('pause-button');
+            pauseButton.disabled = true; 
+
+            const board = document.getElementById('game-board');
+            
+            if (!isRestarted) {
+                board.innerHTML = `
+                    <div class="col-span-full flex flex-col items-center justify-center p-8 bg-white/90 rounded-xl shadow-2xl">
+                        <h2 class="text-3xl font-extrabold text-blue-700 mb-4">🎉 ยินดีด้วย! คุณจับคู่สำเร็จครบทุกคู่! 🎉</h2>
+                        <p class="text-xl text-gray-700">ผู้เล่น <span class="text-indigo-600 font-extrabold">${playerName}</span> ทำได้สำเร็จในเวลา: <span class="text-red-500 font-extrabold">${finalTimeDisplay}</span></p>
+                        <p class="text-lg text-gray-600 mt-2">พยายามจับคู่ให้เร็วขึ้นเพื่อทำสถิติใหม่!</p>
+                        <button id="restart-button" class="mt-6 px-8 py-3 bg-indigo-600 text-white text-lg font-semibold rounded-full shadow-lg hover:bg-indigo-700 transform hover:scale-105 transition duration-300">
+                            เล่นใหม่อีกครั้ง
+                        </button>
+                    </div>
+                `;
+                document.getElementById('restart-button').addEventListener('click', startNewGameWrapper); 
+                document.getElementById('score').textContent = `เวลาสุดท้าย: ${finalTimeDisplay}`;
+                document.getElementById('message').textContent = 'จบเกมแล้ว!';
+                
+                // Hide Pause button, show Start button
+                document.getElementById('start-button').style.display = 'inline-block';
+                document.getElementById('pause-button').style.display = 'none';
+
+                // Optionally delete the finished game state from Firestore
+                try {
+                    await deleteDoc(getGameDocRef(userId));
+                } catch (e) {
+                    console.error("Error deleting finished game state:", e);
+                }
+            } else {
+                 // Restarting, so re-enable start button
+                 document.getElementById('start-button').style.display = 'inline-block';
+                 document.getElementById('pause-button').style.display = 'none';
+            }
+        };
+
+        const resetGame = () => {
+            // **สำคัญ:** สุ่มการ์ดใหม่ทุกครั้งที่รีเซ็ต เพื่อให้ผู้เล่นแต่ละคนได้ตำแหน่งการ์ดที่ต่างกัน
+            gameCards = shuffleArray(generateCards()); 
+            flippedCards = [];
+            matchesFound = 0;
+            isProcessing = false;
+            isPaused = false; 
+            
+            resetTimer();
+            document.getElementById('score').textContent = `เวลาที่ใช้: 00:00`;
+            updatePlayerNameDisplay(); // Updated with safety check
+
+            const pauseButton = document.getElementById('pause-button');
+            if (pauseButton) {
+                pauseButton.textContent = 'หยุดชั่วคราว (Pause)';
+                pauseButton.classList.remove('bg-green-500', 'hover:bg-green-600');
+                pauseButton.classList.add('bg-yellow-500', 'hover:bg-yellow-600');
+                pauseButton.disabled = true; 
+            }
+            
+            document.getElementById('pause-button').style.display = 'none';
+            const startButton = document.getElementById('start-button');
+            startButton.textContent = 'เริ่มเกมใหม่';
+            startButton.style.display = 'inline-block';
+
+            renderCards();
+            showMessage('กดปุ่ม "เริ่มเกมใหม่" เพื่อเริ่มจับเวลาและเล่นเกม', 'text-gray-600');
+        };
+        
+        // =================================================================
+        // 8. INPUT AND START FLOW
+        // =================================================================
+
+        const showNameInput = () => {
+            document.getElementById('name-input-overlay').classList.remove('hidden');
+            document.getElementById('player-name-input').value = playerName;
+            document.getElementById('player-name-input').focus();
+        }
+
+        window.submitName = () => {
+            const nameInput = document.getElementById('player-name-input');
+            const name = nameInput.value.trim();
+
+            if (name) {
+                document.getElementById('name-input-overlay').classList.add('hidden');
+                startNewGame(name, false, true); // New game, reset timer, save immediately
+            } else {
+                showMessage('กรุณากรอกชื่อก่อนเริ่มเกม!', 'text-red-500'); 
+            }
+        }
+
+
+        const startNewGame = async (name, isResuming = false, saveInitial = false) => {
+            playerName = name;
+            updatePlayerNameDisplay();
+
+            // Only generate new cards if it's not resuming
+            if (!isResuming) {
+                resetGame(); // Generates new shuffled cards
+            }
+
+            if (saveInitial) {
+                // Save the new shuffled game state before starting the timer
+                await saveGameState(true); // true to reset elapsed time to 0
+            }
+
+            // Start timer logic
+            if (!isResuming) {
+                 // For fresh start
+                 elapsedTime = 0;
+            }
+            startTime = Date.now() - elapsedTime; // Resume from loaded time (0 if fresh start)
+            timerInterval = setInterval(updateTimerDisplay, 1000);
+            isPaused = false;
+            
+            // Update button visibility
+            document.getElementById('pause-button').disabled = false;
+            document.getElementById('pause-button').style.display = 'inline-block';
+            document.getElementById('start-button').style.display = 'none';
+
+            showMessage(`ยินดีต้อนรับคุณ ${playerName}! เกมเริ่มแล้ว! จับคู่ให้ไว!`, 'text-blue-600');
+            renderCards(); // Ensure final render
+        }
+        
+        window.startNewGameWrapper = () => {
+            // Force a new game process
+            if (!playerName) {
+                showNameInput(); 
+            } else {
+                // If name exists, proceed to a new game (which calls resetGame and saves new shuffled data)
+                startNewGame(playerName, false, true); 
+            }
+        }
+
+
+        // Start initialization
+        window.onload = () => {
+            initFirebase(); 
+            // The rest of the setup (resetGame, showNameInput) is handled inside loadGameData
+        };
+
+        // Export functions for use in HTML buttons
+        window.togglePause = togglePause;
+        window.signOutUser = signOutUser;
+    </script>
+</head>
+<body class="bg-gray-100 min-h-screen p-4 sm:p-8">
+
+    <!-- Name Input Overlay -->
+    <div id="name-input-overlay" class="fixed inset-0 bg-gray-900 bg-opacity-80 z-50 flex items-center justify-center hidden">
+        <div class="bg-white p-8 rounded-xl shadow-2xl max-w-sm w-full text-center">
+            <h2 class="text-2xl font-bold text-gray-800 mb-4">ยินดีต้อนรับสู่เกมจับคู่!</h2>
+            <p class="text-gray-600 mb-4">กรุณากรอกชื่อผู้เล่นก่อนเริ่มเกม</p>
+            <input type="text" id="player-name-input" placeholder="ชื่อ-นามสกุล หรือชื่อเล่น" class="w-full p-3 border border-gray-300 rounded-lg mb-4 focus:ring-blue-500 focus:border-blue-500" required>
+            <button onclick="submitName()" class="w-full px-4 py-3 bg-blue-600 text-white text-lg font-semibold rounded-lg shadow-md hover:bg-blue-700 transition duration-150">
+                เริ่มเกม
+            </button>
+        </div>
+    </div>
+
+    <div class="max-w-7xl mx-auto">
+        <header class="text-center mb-8 bg-white p-6 rounded-xl shadow-lg">
+            <h1 class="text-3xl sm:text-4xl font-extrabold text-gray-800">เกมจับคู่: ความปลอดภัยของระบบสารสนเทศ</h1>
+            <p class="text-lg text-gray-500 mt-2">จับคู่ 'ประเภทภัยคุกคาม' กับ 'ผลกระทบหรือตัวอย่าง' ที่เกี่ยวข้อง</p>
+        </header>
+
+        <main>
+            <div class="flex flex-col sm:flex-row justify-between items-center mb-6 p-4 bg-white rounded-xl shadow">
+                 <div class="text-lg font-medium text-gray-600 order-1 sm:order-none mb-2 sm:mb-0">
+                    ผู้เล่น: <span id="player-name-display" class="font-bold text-gray-800">...</span>
+                    <span id="player-id-display" class="text-xs text-gray-400">(กำลังตรวจสอบสิทธิ์...)</span>
+                </div>
+                <div class="text-xl font-bold text-gray-700 order-2 sm:order-none">
+                    <span id="score">เวลาที่ใช้: 00:00</span>
+                </div>
+                
+                <div class="flex space-x-3 mt-3 sm:mt-0 order-3 sm:order-none">
+                    <!-- Pause Button (Hidden initially) -->
+                    <button id="pause-button" onclick="togglePause()" class="px-4 py-2 bg-yellow-500 text-white font-semibold rounded-lg shadow-md hover:bg-yellow-600 transition duration-150" disabled style="display: none;">
+                        หยุดชั่วคราว (Pause)
+                    </button>
+                    <!-- Start/Restart Button -->
+                    <button id="start-button" onclick="startNewGameWrapper()" class="px-4 py-2 bg-pink-500 text-white font-semibold rounded-lg shadow-md hover:bg-pink-600 transition duration-150" style="display: none;">
+                        เริ่มเกมใหม่
+                    </button>
+                    <!-- Logout Button -->
+                    <button id="logout-button" onclick="signOutUser()" class="px-4 py-2 bg-red-600 text-white font-semibold rounded-lg shadow-md hover:bg-red-700 transition duration-150">
+                        ออกจากเกม (Log Out)
+                    </button>
+                </div>
+            </div>
+
+            <!-- Grid 4x4 (16 Cards) -->
+            <div id="game-board" class="grid grid-cols-4 gap-4 max-w-7xl mx-auto">
+                <!-- Cards will be injected here by JavaScript -->
+            </div>
+
+            <div id="loading-indicator" class="text-center p-8 text-xl font-semibold text-blue-500">
+                กำลังโหลดข้อมูลผู้เล่น...
+            </div>
+            <p id="message" class="text-lg text-gray-600 font-bold mt-4 text-center hidden">รอการดำเนินการ...</p>
+        </main>
+    </div>
+
+</body>
+</html>
